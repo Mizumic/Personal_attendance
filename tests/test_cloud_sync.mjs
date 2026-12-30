@@ -18,6 +18,7 @@ const EXPOSE = [
   '    cloud: cloudCfg, rev: _cloudRev, failures: _cloudFailures, busy: _cloudBusy,',
   '    pending: _cloudPending, now: Date.now() }; },',
   '  cloudSyncNow: cloudSyncNow,',
+  '  cloudStatusText: cloudStatusText,',
   '  completeHomework: completeHomework,',
   '  adoptRestoredDb: adoptRestoredDb,',
   '  resetAllData: resetAllData,',
@@ -156,7 +157,7 @@ function makeSession({ db, cloud, quota = false, quotaAll = false, readFail = fa
     assert(req, '没有可应答的请求');
     assert(!req.aborted, '请求已超时中止');
     const payload = body !== undefined ? body
-      : { ok: true, count: req.body.homework.length, receivedAt: EPOCH + clock.time };
+      : { ok: true, count: req.body.homework.length, receivedAt: EPOCH + clock.time, prefs: { ok: true } };
     req.resolve({
       ok: status >= 200 && status < 300,
       status,
@@ -167,7 +168,7 @@ function makeSession({ db, cloud, quota = false, quotaAll = false, readFail = fa
     });
     return defer ? Promise.resolve() : flush();
   }
-  return { memory, elements, requests, app, test, advance, flush, reply, timerErrors, clock };
+  return { memory, elements, requests, app, test, advance, flush, reply, timerErrors, clock, sandbox };
 }
 
 const results = [];
@@ -359,6 +360,8 @@ for (const raw of ['{', '{"homework":"bad","members":[]}', '[]']) {
     { name: '2xx 非 JSON', reply: { nonJson: true }, expect: /JSON/ },
     { name: '显式 ok:false', reply: { body: { ok: false, error: '服务器拒绝了这次同步' } }, expect: /拒绝/ },
     { name: '条数不一致', reply: { body: { ok: true, count: 99, receivedAt: 1 } }, expect: /条数/ },
+    { name: '接收时间非法', reply: { body: { ok: true, count: 1, receivedAt: 0, prefs: { ok: true } } }, expect: /接收时间/ },
+    { name: '偏好回执不完整', reply: { body: { ok: true, count: 1, receivedAt: 1, prefs: {} } }, expect: /未确认提醒时点/ },
     { name: 'HTTP 500', reply: { status: 500, body: { ok: false } }, expect: /HTTP 500/ },
     { name: '偏好保存失败', reply: { body: { ok: true, count: 1, receivedAt: 1, prefs: { ok: false, error: 'pref write failed' } } }, expect: /提醒时点保存失败/ }
   ];
@@ -446,5 +449,94 @@ for (const raw of ['{', '{"homework":"bad","members":[]}', '[]']) {
   ok('首次使用：不自动上传空清单覆盖远端，手动同步可用');
 }
 
-assert.equal(results.length, 21, '用例数量应与预期一致（实际 ' + results.length + '）');
+// 13) 老接收端只确认了作业：保留待办，不因回执缺字段而连续重写已收下的快照。
+{
+  const s = makeSession({ db: baseDb([{ ...ITEM }]), cloud: { ...CLOUD_A } });
+  await s.advance(3000);
+  await s.reply(s.requests[0], { body: { ok: true, count: 1, receivedAt: 1 } });
+  await s.advance(300000);
+  const saved = JSON.parse(s.memory.get(CLOUD_KEY));
+  assert.equal(saved.lastOk, false);
+  assert.match(saved.lastErr, /作业已收下.*未确认提醒时点/);
+  assert.equal(saved.pending, true);
+  assert.equal(saved.ackedRev, 0);
+  assert.equal(s.requests.length, 1);
+  s.app.cloudSyncNow();
+  await s.reply(s.requests[1]);
+  assert.equal(stateOf(s).cloud.pending, false);
+  assert.deepEqual(s.requests[1].body.prefs, s.requests[0].body.prefs);
+  ok('旧接收端没回偏好：不误清、无连续重传，配对后可手动确认');
+}
+
+// 14) 检查更新不能清空同源其他应用的缓存或注销它们的控制器。
+{
+  const s = makeSession({ db: baseDb([{ ...ITEM }]) });
+  const w = s.sandbox, calls = [];
+  const scope = 'https://web.example/dorm/';
+  w.URL = URL;
+  w.location.href = scope + 'index.html';
+  w.location.replace = () => calls.push('reload');
+  w.caches = { keys: async () => ['other'], delete: async () => calls.push('delete') };
+  const other = { scope: 'https://web.example/', unregister: async () => calls.push('unregister'),
+    update: async () => calls.push('foreign') };
+  w.navigator.serviceWorker = { getRegistrations: async () => [other], getRegistration: async () => other };
+  s.app.checkUpdate();
+  await s.advance(1000);
+  assert.deepEqual(calls, ['reload']);
+  calls.length = 0;
+  w.navigator.serviceWorker.getRegistration = async () => ({ scope, update: async () => calls.push('update') });
+  s.app.checkUpdate();
+  await s.advance(2000);
+  assert.deepEqual(calls, ['update', 'reload']);
+  calls.length = 0;
+  w.navigator.serviceWorker.getRegistration = async () => ({ scope, update: async () => { throw new Error('offline'); } });
+  s.app.checkUpdate();
+  await s.advance(3000);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(storedDb(s).homework[0], ITEM);
+  ok('检查更新仅刷新本应用，更新失败保留现页、数据和缓存');
+}
+
+// 15) 旧页面留下的“成功”没有肯定偏好回执，不能直接亮勾，也不能仅为补证而静默覆盖。
+{
+  const s = makeSession({ db: baseDb([{ ...ITEM }]), cloud: { ...CLOUD_A, lastOk: true,
+    lastAt: EPOCH - 1000, rev: 1, ackedRev: 1, pending: false,
+    ackedTarget: CLOUD_A.url + '\n' + CLOUD_A.token } });
+  await s.advance(30000);
+  assert.equal(s.requests.length, 0);
+  assert.doesNotMatch(s.test.cloudStatusText(), /✓/);
+  assert.match(s.test.cloudStatusText(), /旧版.*提醒时点/);
+  s.app.cloudSyncNow();
+  await s.reply(s.requests[0]);
+  const reopen = makeSession({ db: s.memory.get(DB_KEY), cloud: s.memory.get(CLOUD_KEY) });
+  await reopen.advance(30000);
+  assert.equal(reopen.requests.length, 0);
+  assert.match(reopen.test.cloudStatusText(), /✓/);
+  ok('旧版成功标记不冒充完整确认；手动确认后重开仍有效');
+}
+
+// 16) 浏览器 update() 返回并不等于新壳安装成功。只有正常激活后才刷新。
+for (const state of ['redundant', 'activated']) {
+  const s = makeSession({ db: baseDb([{ ...ITEM }]) });
+  const w = s.sandbox, scope = 'https://web.example/dorm/';
+  const worker = new EventTarget();
+  worker.state = 'installing';
+  let reloads = 0;
+  w.URL = URL;
+  w.location.href = scope;
+  w.location.replace = () => reloads++;
+  const reg = { scope, installing: worker, update: async () => reg };
+  w.navigator.serviceWorker = { getRegistration: async () => reg };
+  s.app.checkUpdate();
+  await s.advance(500);
+  assert.equal(reloads, 0, '安装尚未结束，不能先刷新');
+  worker.state = state;
+  worker.dispatchEvent(new Event('statechange'));
+  await s.advance(60000);
+  assert.equal(reloads, state === 'activated' ? 1 : 0);
+  assert.deepEqual(s.timerErrors, []);
+  ok('手动更新等待安装结论：' + state);
+}
+
+assert.equal(results.length, 28, '用例数量应与预期一致（实际 ' + results.length + '）');
 console.log('\n手机端同步回归全部通过：' + results.length + ' 项');

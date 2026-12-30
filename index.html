@@ -397,7 +397,7 @@ button,input,select{font-family:inherit;color:inherit;}
 
 /* ================= 常量 ================= */
 /* 发版时和 sw.js 的 CACHE 版本一起改 —— 设置页会显示它，方便确认手机上是不是新版 */
-var APP_VER = 'v2.12（2026-12-30）';
+var APP_VER = 'v2.13（2026-12-30）';
 var DB_KEY = 'dormAttendance.v1';
 var BACKUP_KEY = 'dormAttendance.lastBackupAt';
 var CLOUD_KEY = 'dormAttendance.cloud';
@@ -645,6 +645,8 @@ function loadCloud(){
   }
   if(typeof cloudCfg.ackedTarget !== 'string') cloudCfg.ackedTarget = '';
   if(typeof cloudCfg.pending !== 'boolean') cloudCfg.pending = (cloudCfg.rev > cloudCfg.ackedRev);
+  // 退回旧页面时它只记失败，不会推进修订号或设置 pending。再升级要能补传已落盘的新内容。
+  if(cloudCfg.lastOk === false) cloudCfg.pending = true;
   _cloudRev = cloudCfg.rev;
   _cloudFailures = 0;
 }
@@ -716,8 +718,8 @@ function scheduleCloudSync(delay){
 /* 一次同步尝试：冻结发送时的本地修订号与目标（地址+密钥）与快照正文。
    - 在途期间又有改动：只标待发，等旧应答回来后合并成一份最新快照补发一次；
    - 旧应答只确认它自己那份修订，绝不"清掉"更新的待同步标记；
-   - 只有 HTTP 2xx + JSON 回执 ok:true + 条数一致 + 带 receivedAt（且服务端没有
-     报偏好保存失败）才算成功；非 JSON / 拒绝 / 超时 / 条数不符都保留待同步；
+   - 只有 HTTP 2xx + JSON 回执 ok:true + 条数一致 + 有效 receivedAt + prefs.ok:true
+     才算成功；老接收端不回偏好结果，保留待同步但不连续重写快照；
    - 失败有限退避重试，手动「立即同步」可随时补传；
    - 本地修订号只用于本机判断"这份是不是最新"，不是跨设备全局时钟。 */
 function cloudSyncNow(manual){
@@ -758,7 +760,7 @@ function cloudSyncNow(manual){
   cloudCfg.lastOk = null; cloudCfg.lastErr = '同步中…';
   saveCloud(); refreshCloudStatus();
 
-  var failedForCurrent = false;
+  var failedForCurrent = false, unconfirmedPrefs = false;
   var opts = {
     method:'POST',
     headers:{ 'Content-Type':'application/json', 'X-Auth':sentToken },
@@ -780,9 +782,13 @@ function cloudSyncNow(manual){
     if(j && j.ok === false) throw new Error(j.error || '服务器拒绝了这次同步');
     if(!j || typeof j !== 'object' || j.ok !== true) throw new Error('服务器回执格式不对');
     if(typeof j.count !== 'number' || j.count !== sentCount) throw new Error('服务器回执条数不一致');
-    if(typeof j.receivedAt !== 'number') throw new Error('服务器回执缺少接收时间');
+    if(!Number.isSafeInteger(j.receivedAt) || j.receivedAt <= 0) throw new Error('服务器回执接收时间无效');
     if(j.prefs && j.prefs.ok === false)
       throw new Error('作业已收下，但提醒时点保存失败：' + (j.prefs.error || '服务器写入失败'));
+    if(!j.prefs || j.prefs.ok !== true){
+      unconfirmedPrefs = true;
+      throw new Error('作业已收下，但服务器未确认提醒时点。请在接收端更新后点「立即同步」');
+    }
     if(sentTarget === cloudTarget()){
       cloudCfg.ackedRev = Math.max(Number(cloudCfg.ackedRev) || 0, sentRev);
       cloudCfg.ackedTarget = sentTarget;
@@ -792,6 +798,8 @@ function cloudSyncNow(manual){
       _cloudPending = false;
       _cloudFailures = 0;
       cloudCfg.lastAt = Date.now(); cloudCfg.lastOk = true; cloudCfg.lastErr = '';
+      // 旧页面也会写 lastOk/lastAt，但不要求偏好回执。将肯定确认绑定到这次成功时间。
+      cloudCfg.prefsConfirmedAt = cloudCfg.lastAt;
     } else {
       /* 旧应答：只确认旧修订；更新的本地改动 / 新目标仍然待发 */
       cloudCfg.pending = true;
@@ -818,7 +826,7 @@ function cloudSyncNow(manual){
     saveCloud(); refreshCloudStatus();
     if(!cloudSyncNeeded() || !cloudReady() || DB_STATE !== 'ok' || !DB_WRITE_OK || DB_FRESH) return;
     if(failedForCurrent){
-      if(_cloudFailures <= CLOUD_RETRY_MAX){
+      if(!unconfirmedPrefs && _cloudFailures <= CLOUD_RETRY_MAX){
         var d = CLOUD_RETRY_DELAYS[_cloudFailures - 1] || CLOUD_RETRY_DELAYS[CLOUD_RETRY_DELAYS.length - 1];
         if(_cloudRetryTimer) clearTimeout(_cloudRetryTimer);
         _cloudRetryTimer = setTimeout(function(){ _cloudRetryTimer = null; App.cloudSyncNow(false); }, d);
@@ -854,6 +862,8 @@ function cloudStatusText(){
   if(!DB_WRITE_OK || !LS_OK) return '本机存储写入失败，改动仅本页可见，已暂停上传。';
   if(_cloudBusy) return '同步中…';
   var pending = cloudSyncNeeded();
+  if(cloudCfg.lastOk === true && cloudCfg.lastAt && cloudCfg.prefsConfirmedAt !== cloudCfg.lastAt)
+    return '旧版同步记录不能确认提醒时点。' + (pending ? '有更改待同步。' : '核对本机作业后可点「立即同步」。');
   if(cloudCfg.lastOk === true && cloudCfg.lastAt)
     return '上次同步：' + fmtAgo(cloudCfg.lastAt) + ' ✓' + (pending ? '（有更改待同步）' : '');
   if(cloudCfg.lastOk === false)
@@ -2486,8 +2496,8 @@ function viewSettings(){
      +   '<div class="card-note">当前 ' + APP_VER + '</div></div>'
      +   '<div style="font-size:12px;color:var(--text3);margin-bottom:10px">'
      +     '这个工具装到手机主屏后会把页面缓存到本地，所以<b>发新版本了也可能还在看旧的</b>。'
-     +     '界面看着不对就点下面的按钮，强制拉一次最新版。<br>它只清页面缓存，'
-     +     '<b>不会动你录入的考勤 / 在宿 / 课表 / 作业数据</b>。'
+     +     '联网后点下面的按钮检查更新。<br>更新会保留离线页面，'
+     +     '<b>不会清除你录入的考勤 / 在宿 / 课表 / 作业数据</b>。'
      +   '</div>'
      +   '<div class="btn-row">'
      +     '<button class="btn primary" onclick="App.checkUpdate()">立即检查更新</button>'
@@ -3684,35 +3694,24 @@ var App = {
   },
 
   /* ---- 版本更新 ---- */
-  /* 手动拉取最新版：清掉页面缓存 + 注销 Service Worker，再带时间戳重载。
-     只动缓存与 SW，不碰 localStorage，所以录入的数据是安全的。 */
+  /* 只请求本目录的控制器更新。新壳安装成功前不清缓存，不注销其他子站的控制器。 */
   checkUpdate:function(){
     var msg = document.getElementById('updMsg');
-    function say(t){ if(msg) msg.innerHTML = t; }
+    function say(t){ if(msg) msg.textContent = t; }
+    if(!DB_WRITE_OK || !LS_OK){ say('还有改动只在本页，请先备份，暂不刷新。'); return; }
+    if(navigator.onLine === false){ say('当前离线，请联网后再检查。'); return; }
     say('正在检查…');
-
-    var jobs = [];
-    try{
-      if(window.caches && window.caches.keys){
-        jobs.push(caches.keys().then(function(ks){
-          return Promise.all(ks.map(function(k){ return caches.delete(k); }));
-        }));
-      }
-    }catch(e){}
-    try{
-      if(navigator.serviceWorker && navigator.serviceWorker.getRegistrations){
-        jobs.push(navigator.serviceWorker.getRegistrations().then(function(rs){
-          return Promise.all(rs.map(function(r){ return r.unregister(); }));
-        }));
-      }
-    }catch(e){}
-
-    Promise.all(jobs)['catch'](function(){})['then'](function(){
-      say('旧缓存已清掉，正在重新加载…');
-      /* 带时间戳重载，顺便绕开浏览器自身的 HTTP 缓存 */
-      var url = location.pathname + '?_u=' + Date.now() + (location.hash || '');
-      setTimeout(function(){ location.replace(url); }, 400);
-    });
+    Promise.resolve().then(function(){
+      if(!navigator.serviceWorker || !navigator.serviceWorker.getRegistration) return;
+      var scope = new URL('./', location.href).href;
+      return navigator.serviceWorker.getRegistration(scope).then(function(reg){
+        if(reg && reg.scope === scope) return reg.update().then(function(){ return waitForShell(reg); });
+      });
+    }).then(function(){
+      if(!DB_WRITE_OK || !LS_OK){ say('本机存储失败，已停止刷新。'); return; }
+      say('正在重新加载…');
+      location.replace(location.pathname + '?_u=' + Date.now() + (location.hash || ''));
+    })['catch'](function(){ say('未能检查更新，已保留当前页面。请联网后重试。'); });
   },
 
   addOverride:function(kind){
@@ -3851,6 +3850,27 @@ window.App = App;
 /* ================= PWA / 离线可用 ================= */
 var PWA = { supported:false, registered:false, state:'pending', error:'' };
 
+/* 注册/更新的 Promise 可先于 install 结束。资源缺失或页面版号不符时，新控制器会转为
+   redundant；不能提前刷新或声称离线可用。超时保留页面，由浏览器自行完成后续安装。 */
+function waitForShell(reg){
+  var worker = reg.installing || reg.waiting || reg.active;
+  if(!worker || worker.state === 'activated') return;
+  return new Promise(function(resolve, reject){
+    var timer = setTimeout(function(){ finish('等待离线页面超时'); }, 30000);
+    function finish(reason){
+      clearTimeout(timer);
+      worker.removeEventListener('statechange', changed);
+      if(reason) reject(new Error(reason)); else resolve();
+    }
+    function changed(){
+      if(worker.state === 'activated') finish();
+      else if(worker.state === 'redundant') finish('离线页面安装失败');
+    }
+    worker.addEventListener('statechange', changed);
+    changed();
+  });
+}
+
 function initPWA(){
   if(location.protocol === 'file:'){
     PWA.state = 'file';           // 本地双击打开时不支持 Service Worker，不影响使用
@@ -3862,7 +3882,7 @@ function initPWA(){
   }
   PWA.supported = true;
   window.addEventListener('load', function(){
-    navigator.serviceWorker.register('sw.js', {scope:'./'}).then(function(){
+    navigator.serviceWorker.register('sw.js', {scope:'./'}).then(waitForShell).then(function(){
       PWA.registered = true;
       PWA.state = 'on';
       render(true);
