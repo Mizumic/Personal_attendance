@@ -397,7 +397,7 @@ button,input,select{font-family:inherit;color:inherit;}
 
 /* ================= 常量 ================= */
 /* 发版时和 sw.js 的 CACHE 版本一起改 —— 设置页会显示它，方便确认手机上是不是新版 */
-var APP_VER = 'v2.11（2026-11-26）';
+var APP_VER = 'v2.12（2026-12-30）';
 var DB_KEY = 'dormAttendance.v1';
 var BACKUP_KEY = 'dormAttendance.lastBackupAt';
 var CLOUD_KEY = 'dormAttendance.cloud';
@@ -430,8 +430,20 @@ var LS_OK = (function(){
   catch(e){ return false; }
 })();
 var MEMSTORE = {};
-function lsGet(k){ try{ return LS_OK ? localStorage.getItem(k) : (MEMSTORE[k]===undefined?null:MEMSTORE[k]); }catch(e){ return null; } }
-function lsSet(k,v){ try{ if(LS_OK) localStorage.setItem(k,v); else MEMSTORE[k]=v; }catch(e){} }
+/* lsRead 区分"读失败"和"这个键不存在"：只有 {ok:true, v:null} 才是首次使用。
+   lsPut 返回是否真的写入成功（配额满 / 隐私模式会抛错），调用方据此决定能不能算已保存。 */
+function lsRead(k){
+  try{
+    if(LS_OK) return { ok:true, v:localStorage.getItem(k) };
+    return { ok:true, v:(MEMSTORE[k]===undefined?null:MEMSTORE[k]) };
+  }catch(e){ return { ok:false, v:null, err:String((e && e.message) || e || '读取失败') }; }
+}
+function lsPut(k,v){
+  try{ if(LS_OK) localStorage.setItem(k,v); else MEMSTORE[k]=v; return true; }
+  catch(e){ return false; }
+}
+function lsGet(k){ var r = lsRead(k); return r.ok ? r.v : null; }
+function lsSet(k,v){ return lsPut(k,v); }
 
 /* ================= 日期工具 ================= */
 function pad2(n){ return (n<10?'0':'')+n; }
@@ -445,6 +457,37 @@ function cnWd(ds){ return '周'+WD[isoWd(parseD(ds))-1]; }
 
 /* ================= 数据层 ================= */
 var db = null;
+/* 本机数据的加载/落盘状态：区分首次使用、读失败、格式损坏与正常可写。
+   读坏或写不进去时绝不拿内存里的值去覆盖原数据/云端。 */
+var DB_STATE = 'ok';        // 'ok' | 'corrupt' | 'unreadable'
+var DB_FRESH = false;       // 本次启动是首次使用（没有旧库）
+var DB_WRITE_OK = true;     // 最近一次写入是否真的落到 localStorage
+
+/* 形状校验：解析出来是对象还不够，已知字段的类型必须对，否则 normalize 会把坏值
+   静默修成空数组再落盘/上传 —— 那等于用"空清单"覆盖用户原数据。 */
+function dbShapeOk(o){
+  if(!o || typeof o !== 'object' || Array.isArray(o)) return false;
+  var known = ['version','config','members','courses','overrides','attendance',
+               'dorm','courseNotes','dayNotes','homework'];
+  var hasKnown = false;
+  for(var i=0;i<known.length;i++){ if(Object.prototype.hasOwnProperty.call(o, known[i])){ hasKnown = true; break; } }
+  if(!hasKnown) return false;
+  function isPlain(x){ return !!x && typeof x === 'object' && !Array.isArray(x); }
+  var arrKeys = ['members','courses','homework'];
+  for(var a=0;a<arrKeys.length;a++){
+    if(Object.prototype.hasOwnProperty.call(o, arrKeys[a]) && !Array.isArray(o[arrKeys[a]])) return false;
+  }
+  var objKeys = ['config','overrides','attendance','dorm','courseNotes','dayNotes'];
+  for(var b=0;b<objKeys.length;b++){
+    if(Object.prototype.hasOwnProperty.call(o, objKeys[b]) && !isPlain(o[objKeys[b]])) return false;
+  }
+  if(Array.isArray(o.homework)){
+    for(var h=0;h<o.homework.length;h++){
+      if(!isPlain(o.homework[h])) return false;
+    }
+  }
+  return true;
+}
 
 function defaultConfig(){
   return {
@@ -540,9 +583,27 @@ function normalize(){
   db.members.forEach(function(m,i){ if(!m.color) m.color = MEMBER_COLORS[i%MEMBER_COLORS.length]; });
 }
 
-function saveDb(){
-  lsSet(DB_KEY, JSON.stringify(db));
-  scheduleCloudSync();   // 配了云端同步就把作业快照稍后送出去；没配则什么都不做
+/* 落盘成功才算"保存了"：
+   - 损坏态下拒绝写入（保护原值，等用户明确从备份恢复或清空）；
+   - 写失败（配额满 / 隐私模式）只改在内存里，不安排上传，避免把重开后留不住的值推给云端；
+   - initial=true 是首次使用时的建库写入（此时云端设置还没加载，不碰同步元数据）。 */
+function saveDb(initial){
+  if(DB_STATE !== 'ok') return false;
+  var text;
+  try{ text = JSON.stringify(db); }catch(e){ DB_WRITE_OK = false; return false; }
+  var ok = lsPut(DB_KEY, text) && LS_OK;
+  if(!ok){
+    DB_WRITE_OK = false;
+    if(_cloudTimer){ clearTimeout(_cloudTimer); _cloudTimer = null; }
+    if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer = null; }
+    return false;
+  }
+  DB_WRITE_OK = true;
+  if(initial) return true;
+  DB_FRESH = false;
+  markCloudDirty();
+  scheduleCloudSync();
+  return true;
 }
 
 /* ================= 云端同步（作业快照 → 自建服务器） =================
@@ -551,8 +612,11 @@ function saveDb(){
    - 只传作业数据，不传出勤 / 在宿 / 课表；
    - 地址与密钥只存本机独立 key（dormAttendance.cloud），不进备份文件；
    - 没配置时所有函数静默 no-op，不影响原有功能。 */
-var cloudCfg = { url:'', token:'', lastAt:0, lastOk:null, lastErr:'' };
-var _cloudTimer = null, _cloudBusy = false;
+var cloudCfg = { url:'', token:'', lastAt:0, lastOk:null, lastErr:'',
+                 rev:0, ackedRev:0, ackedTarget:'', pending:false };
+var _cloudTimer = null, _cloudBusy = false, _cloudPending = false;
+var _cloudRev = 0, _cloudFailures = 0, _cloudRetryTimer = null;
+var CLOUD_RETRY_MAX = 3, CLOUD_RETRY_DELAYS = [5000, 15000, 60000];
 
 function loadCloud(){
   var raw = lsGet(CLOUD_KEY);
@@ -569,9 +633,35 @@ function loadCloud(){
   if(!Array.isArray(cloudCfg.pushTimes) || !cloudCfg.pushTimes.length){
     cloudCfg.pushTimes = [cloudCfg.pushTime || '21:30'];
   }
+  /* 同步元数据只记「是否待同步 + 版本」，不备份任何个人内容。
+     老版本的云端设置没有 rev：视为有一份待确认修订，升级后首次打开补传一次；
+     之后的版本只有在本地真的改过（或换了目标）才会重新上传。 */
+  if(typeof cloudCfg.rev !== 'number' || !isFinite(cloudCfg.rev) || cloudCfg.rev < 0
+     || cloudCfg.rev !== Math.floor(cloudCfg.rev)){
+    cloudCfg.rev = 1; cloudCfg.ackedRev = 0; cloudCfg.ackedTarget = ''; cloudCfg.pending = true;
+  }
+  if(typeof cloudCfg.ackedRev !== 'number' || !isFinite(cloudCfg.ackedRev) || cloudCfg.ackedRev < 0){
+    cloudCfg.ackedRev = 0;
+  }
+  if(typeof cloudCfg.ackedTarget !== 'string') cloudCfg.ackedTarget = '';
+  if(typeof cloudCfg.pending !== 'boolean') cloudCfg.pending = (cloudCfg.rev > cloudCfg.ackedRev);
+  _cloudRev = cloudCfg.rev;
+  _cloudFailures = 0;
 }
-function saveCloud(){ lsSet(CLOUD_KEY, JSON.stringify(cloudCfg)); }
+function saveCloud(){ return lsSet(CLOUD_KEY, JSON.stringify(cloudCfg)); }
 function cloudReady(){ return !!(cloudCfg.url && cloudCfg.token); }
+function cloudTarget(){ return String(cloudCfg.url || '') + '\n' + String(cloudCfg.token || ''); }
+function cloudSyncNeeded(){
+  return cloudCfg.pending === true || _cloudRev > (Number(cloudCfg.ackedRev) || 0)
+      || cloudTarget() !== String(cloudCfg.ackedTarget || '');
+}
+function markCloudDirty(){
+  _cloudRev = Math.max(_cloudRev, Number(cloudCfg.rev) || 0) + 1;
+  cloudCfg.rev = _cloudRev;
+  cloudCfg.pending = true;
+  if(_cloudBusy) _cloudPending = true;
+  saveCloud();
+}
 
 /* ================= 语音识别（DeepSeek ASR） =================
    直连官方接口，不经过任何中转：
@@ -614,10 +704,133 @@ function cloudSnapshot(){
   };
 }
 /* 数据变更后延迟一小段再上传：连续操作只发最后一份 */
-function scheduleCloudSync(){
-  if(!cloudReady()) return;
+function scheduleCloudSync(delay){
+  if(!cloudReady() || DB_STATE !== 'ok' || !DB_WRITE_OK || DB_FRESH) return;
+  if(!cloudSyncNeeded()) return;
   if(_cloudTimer) clearTimeout(_cloudTimer);
-  _cloudTimer = setTimeout(function(){ _cloudTimer = null; App.cloudSyncNow(); }, 5000);
+  if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer = null; }
+  var ms = (typeof delay === 'number') ? delay : 5000;
+  _cloudTimer = setTimeout(function(){ _cloudTimer = null; App.cloudSyncNow(false); }, ms);
+}
+
+/* 一次同步尝试：冻结发送时的本地修订号与目标（地址+密钥）与快照正文。
+   - 在途期间又有改动：只标待发，等旧应答回来后合并成一份最新快照补发一次；
+   - 旧应答只确认它自己那份修订，绝不"清掉"更新的待同步标记；
+   - 只有 HTTP 2xx + JSON 回执 ok:true + 条数一致 + 带 receivedAt（且服务端没有
+     报偏好保存失败）才算成功；非 JSON / 拒绝 / 超时 / 条数不符都保留待同步；
+   - 失败有限退避重试，手动「立即同步」可随时补传；
+   - 本地修订号只用于本机判断"这份是不是最新"，不是跨设备全局时钟。 */
+function cloudSyncNow(manual){
+  if(manual !== false){
+    _cloudFailures = 0;
+    if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer = null; }
+  }
+  /* 设置页开着的话先收走输入框里的值（没点失焦直接按「立即同步」也不丢） */
+  var uEl = document.getElementById('cloud_url');
+  var tEl = document.getElementById('cloud_token');
+  if(uEl) cloudCfg.url = (uEl.value || '').trim();
+  if(tEl) cloudCfg.token = (tEl.value || '').trim();
+  saveCloud();
+  var prob = cloudUrlProblem(cloudCfg.url);
+  if(prob){ cloudCfg.lastOk = false; cloudCfg.lastErr = prob; saveCloud(); refreshCloudStatus(); return false; }
+  if(!cloudCfg.token){ cloudCfg.lastOk = false; cloudCfg.lastErr = '还没填同步密钥'; saveCloud(); refreshCloudStatus(); return false; }
+  if(!cloudReady()) return false;
+  if(DB_STATE !== 'ok' || !DB_WRITE_OK || (DB_FRESH && manual === false)){
+    cloudCfg.lastOk = false;
+    cloudCfg.lastErr = DB_STATE !== 'ok' ? '本机数据读取异常，已暂停上传（请先从备份恢复）'
+                      : (!DB_WRITE_OK ? '本机数据尚未成功保存，已暂停上传'
+                                       : '首次使用尚未产生数据，已暂停自动上传');
+    saveCloud(); refreshCloudStatus(); return false;
+  }
+  if(_cloudBusy){ _cloudPending = true; if(!cloudCfg.pending){ cloudCfg.pending = true; saveCloud(); } return false; }
+  if(manual === false && !cloudSyncNeeded()) return false;
+
+  var sentRev = _cloudRev;
+  var sentTarget = cloudTarget();
+  var sentUrl = cloudCfg.url, sentToken = cloudCfg.token;
+  var snap = cloudSnapshot();
+  var sentCount = snap.homework.length;
+  var sentBody = JSON.stringify(snap);
+  _cloudBusy = true;
+  _cloudPending = false;
+  if(_cloudTimer){ clearTimeout(_cloudTimer); _cloudTimer = null; }
+  if(_cloudRetryTimer){ clearTimeout(_cloudRetryTimer); _cloudRetryTimer = null; }
+  cloudCfg.lastOk = null; cloudCfg.lastErr = '同步中…';
+  saveCloud(); refreshCloudStatus();
+
+  var failedForCurrent = false;
+  var opts = {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'X-Auth':sentToken },
+    body: sentBody
+  };
+  var to = null;
+  try{
+    var ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    to = setTimeout(function(){ ctrl.abort(); }, 15000);
+  }catch(e){}
+  var p;
+  try{ p = fetch(sentUrl, opts); }
+  catch(e){ p = Promise.reject(e); }
+  p.then(function(r){
+    if(!r.ok) throw new Error('服务器返回 HTTP ' + r.status);
+    return r.json()['catch'](function(){ throw new Error('服务器回执不是合法 JSON'); });
+  }).then(function(j){
+    if(j && j.ok === false) throw new Error(j.error || '服务器拒绝了这次同步');
+    if(!j || typeof j !== 'object' || j.ok !== true) throw new Error('服务器回执格式不对');
+    if(typeof j.count !== 'number' || j.count !== sentCount) throw new Error('服务器回执条数不一致');
+    if(typeof j.receivedAt !== 'number') throw new Error('服务器回执缺少接收时间');
+    if(j.prefs && j.prefs.ok === false)
+      throw new Error('作业已收下，但提醒时点保存失败：' + (j.prefs.error || '服务器写入失败'));
+    if(sentTarget === cloudTarget()){
+      cloudCfg.ackedRev = Math.max(Number(cloudCfg.ackedRev) || 0, sentRev);
+      cloudCfg.ackedTarget = sentTarget;
+    }
+    if(sentRev === _cloudRev && sentTarget === cloudTarget()){
+      cloudCfg.pending = false;
+      _cloudPending = false;
+      _cloudFailures = 0;
+      cloudCfg.lastAt = Date.now(); cloudCfg.lastOk = true; cloudCfg.lastErr = '';
+    } else {
+      /* 旧应答：只确认旧修订；更新的本地改动 / 新目标仍然待发 */
+      cloudCfg.pending = true;
+      _cloudPending = true;
+      if(cloudCfg.lastOk === null){ cloudCfg.lastOk = false; cloudCfg.lastErr = '有更新的本地改动待同步'; }
+    }
+  })['catch'](function(e){
+    var m = String((e && e.message) || e || '未知错误');
+    if(/abort/i.test(m)) m = '超时：15 秒没有响应';
+    else if(/Failed to fetch|NetworkError|load failed/i.test(m))
+      m = '连不上：检查地址、https 与服务器是否在运行';
+    if(sentRev === _cloudRev && sentTarget === cloudTarget()){
+      failedForCurrent = true;
+      cloudCfg.pending = true;
+      cloudCfg.lastOk = false; cloudCfg.lastErr = m;
+      _cloudFailures++;
+    } else {
+      cloudCfg.pending = true;
+      _cloudPending = true;
+    }
+  })['then'](function(){
+    if(to) clearTimeout(to);
+    _cloudBusy = false;
+    saveCloud(); refreshCloudStatus();
+    if(!cloudSyncNeeded() || !cloudReady() || DB_STATE !== 'ok' || !DB_WRITE_OK || DB_FRESH) return;
+    if(failedForCurrent){
+      if(_cloudFailures <= CLOUD_RETRY_MAX){
+        var d = CLOUD_RETRY_DELAYS[_cloudFailures - 1] || CLOUD_RETRY_DELAYS[CLOUD_RETRY_DELAYS.length - 1];
+        if(_cloudRetryTimer) clearTimeout(_cloudRetryTimer);
+        _cloudRetryTimer = setTimeout(function(){ _cloudRetryTimer = null; App.cloudSyncNow(false); }, d);
+      }
+    } else {
+      /* 旧请求结束后合并补发一份最新快照（只排一次） */
+      if(_cloudTimer) clearTimeout(_cloudTimer);
+      _cloudPending = false;
+      _cloudTimer = setTimeout(function(){ _cloudTimer = null; App.cloudSyncNow(false); }, 0);
+    }
+  });
+  return true;
 }
 /* 校验接口地址，返回空串 = 没问题（独立成函数，方便排查） */
 function cloudUrlProblem(u){
@@ -637,10 +850,15 @@ function fmtAgo(ts){
 }
 function cloudStatusText(){
   if(!cloudReady()) return '尚未配置。部署好服务器后，把接口地址与密钥填到上面，点「立即同步」检查连通性。';
+  if(DB_STATE !== 'ok') return '本机数据读取异常，已暂停上传 —— 请先从备份恢复。';
+  if(!DB_WRITE_OK || !LS_OK) return '本机存储写入失败，改动仅本页可见，已暂停上传。';
+  if(_cloudBusy) return '同步中…';
+  var pending = cloudSyncNeeded();
   if(cloudCfg.lastOk === true && cloudCfg.lastAt)
-    return '上次同步：' + fmtAgo(cloudCfg.lastAt) + ' ✓';
+    return '上次同步：' + fmtAgo(cloudCfg.lastAt) + ' ✓' + (pending ? '（有更改待同步）' : '');
   if(cloudCfg.lastOk === false)
-    return '上次同步失败：' + esc(cloudCfg.lastErr || '未知原因');
+    return '上次同步失败：' + esc(cloudCfg.lastErr || '未知原因') + (pending ? ' · 更改仍待同步' : '');
+  if(pending) return '有待同步的更改…';
   return '已配置，尚未同步过 —— 点「立即同步」试试。';
 }
 /* 推送时间步进后，只刷新大字号显示（不整页重画） */
@@ -709,12 +927,79 @@ function foldHead(key, defFolded, inner, extraCls){
 }
 
 function loadDb(){
-  var raw = lsGet(DB_KEY);
+  var r = lsRead(DB_KEY);
   var fresh = false;
-  if(raw){ try{ db = JSON.parse(raw); }catch(e){ db = null; } }
+  db = null;
+  DB_STATE = 'ok'; DB_FRESH = false; DB_WRITE_OK = true;
+  if(!r.ok){
+    /* 读操作本身失败：不知道原来是什么，绝不能当成"没有数据"覆盖 */
+    DB_STATE = 'unreadable';
+  } else if(r.v === null || r.v === undefined){
+    fresh = true;                         // 真的没有这个键：首次使用
+  } else {
+    try{
+      var o = JSON.parse(r.v);
+      if(dbShapeOk(o)) db = o;
+      else DB_STATE = 'corrupt';          // 能解析但结构/字段类型不对：按格式损坏处理
+    }catch(e){ DB_STATE = 'corrupt'; }
+  }
+  if(DB_STATE !== 'ok'){
+    /* 损坏 / 读失败：保留原始值不动（不 saveDb、不上传），页面用临时初始库维持可用，
+       等用户从备份恢复或主动清空后才重新允许写入。 */
+    DB_FRESH = false; DB_WRITE_OK = false;
+    db = seedDb(); normalize();
+    return;
+  }
   if(!db){ db = seedDb(); fresh = true; }
   normalize();
-  if(fresh) saveDb();
+  DB_FRESH = fresh;
+  if(fresh) saveDb(true);
+}
+
+/* 页面顶部提示：损坏态 / 写失败态必须让用户看见，不能看起来像正常保存了 */
+function dbNoticeHTML(){
+  if(DB_STATE === 'corrupt' || DB_STATE === 'unreadable'){
+    return '<div class="tip" style="border-color:#dc2626"><div class="tx">'
+      + '<b>本机数据' + (DB_STATE === 'corrupt' ? '格式损坏' : '读取失败') + '</b>：原始内容已保留、未被覆盖。'
+      + '恢复前<b>不会写入本机，也不会上传云端</b>（避免用空清单覆盖远端）。'
+      + '请从可靠的备份文件恢复：'
+      + '<div style="margin-top:6px"><button class="btn sm primary" onclick="App.importData()">从备份恢复</button></div>'
+      + '</div></div>';
+  }
+  if(DB_WRITE_OK === false || !LS_OK){
+    return '<div class="tip" style="border-color:#d97706"><div class="tx">'
+      + '<b>本机存储写入失败</b>（空间不足或浏览器禁用了本地存储）：刚才的改动<b>仅本页可见</b>，'
+      + '重新打开会丢失，也<b>不会上传云端</b>。请先导出备份，再清理空间或换可用环境；必要时从最近备份恢复。'
+      + '</div><button class="btn sm" onclick="App.exportData()">导出备份</button></div>';
+  }
+  return '';
+}
+
+/* 用户明确从备份恢复 / 主动清空：解除损坏保护，允许重新落盘与同步 */
+function adoptRestoredDb(obj){
+  db = obj;
+  DB_STATE = 'ok';
+  DB_FRESH = false;
+  DB_WRITE_OK = true;
+  normalize();
+  saveDb();
+}
+function resetAllData(){
+  db = seedDb();
+  DB_STATE = 'ok';
+  DB_FRESH = false;
+  DB_WRITE_OK = true;
+  saveDb();
+}
+/* 标记作业完成（完成=归档，不清提醒会在恢复后冒出旧提醒，所以必须清掉 remindAt） */
+function completeHomework(id){
+  var x = db.homework.filter(function(y){ return y.id === id; })[0];
+  if(!x) return;
+  x.done = true;
+  x.doneAt = Date.now();
+  x.remindAt = '';
+  saveDb();
+  render(true);
 }
 
 /* ================= 学期 / 周次 ================= */
@@ -2341,7 +2626,7 @@ function render(keepScroll){
   var y = keepScroll ? window.scrollY : 0;
   renderTop();
   var main = document.getElementById('view');
-  main.innerHTML = VIEWS[state.tab]();
+  main.innerHTML = dbNoticeHTML() + VIEWS[state.tab]();
   renderTabs();
   window.scrollTo(0, keepScroll ? y : 0);
 }
@@ -3197,14 +3482,7 @@ var App = {
   },
   /* 完成 ≠ 删除：只挂一个 done 标记，沉到下面的归档区，点错了还能恢复 */
   doneHomework:function(id){
-    var x = db.homework.filter(function(y){ return y.id===id; })[0];
-    if(!x) return;
-    x.done = true;
-    x.doneAt = Date.now();
-    /* 做完了就别再提醒了：服务器本来也会跳过 done 的，这里清掉免得「恢复」后
-       又冒出一个几天前的旧提醒 */
-    x.remindAt = '';
-    saveDb(); render(true);
+    completeHomework(id);
   },
   /* ---- 作业提醒（2026-11-26）：到点由服务器单推这一条，不掺进每天的汇总里 ---- */
   remindSheet:function(id){
@@ -3303,14 +3581,20 @@ var App = {
 
   /* ---- 云端同步 ---- */
   setCloudUrl:function(v){
-    cloudCfg.url = (v||'').trim();
+    var nv = (v||'').trim();
+    if(cloudCfg.url === nv) return;
+    cloudCfg.url = nv;
     cloudCfg.lastErr = ''; cloudCfg.lastOk = null;
-    saveCloud(); refreshCloudStatus();
+    markCloudDirty();                     // 换了目标：旧目标的成功回执不能算数
+    saveCloud(); refreshCloudStatus(); scheduleCloudSync();
   },
   setCloudToken:function(v){
-    cloudCfg.token = (v||'').trim();
+    var nv = (v||'').trim();
+    if(cloudCfg.token === nv) return;
+    cloudCfg.token = nv;
     cloudCfg.lastErr = ''; cloudCfg.lastOk = null;
-    saveCloud(); refreshCloudStatus();
+    markCloudDirty();
+    saveCloud(); refreshCloudStatus(); scheduleCloudSync();
   },
   /* 推送时点加减（自绘步进器 —— 全按钮、零原生控件：
      iOS 主屏模式下原生 date/time/select 的弹出层都可能"看不见但能盲点"，
@@ -3325,7 +3609,7 @@ var App = {
     var total = (((h * 60 + m + deltaMin) % 1440) + 1440) % 1440;
     arr[idx] = pad2(Math.floor(total / 60)) + ':' + pad2(total % 60);
     cloudCfg.pushTimes = arr;
-    saveCloud();
+    markCloudDirty();
     refreshPushTimeShow();
     scheduleCloudSync();
   },
@@ -3337,7 +3621,7 @@ var App = {
     var total = (parseInt(last[0], 10) * 60 + parseInt(last[1], 10) + 120) % 1440;
     arr.push(pad2(Math.floor(total / 60)) + ':' + pad2(total % 60));
     cloudCfg.pushTimes = arr;
-    saveCloud();
+    markCloudDirty();
     refreshPushTimeShow();
     scheduleCloudSync();
   },
@@ -3346,7 +3630,7 @@ var App = {
     if(arr.length <= 1) return;          // 至少留一个，否则等于关掉了提醒
     arr.splice(idx, 1);
     cloudCfg.pushTimes = arr;
-    saveCloud();
+    markCloudDirty();
     refreshPushTimeShow();
     scheduleCloudSync();
   },
@@ -3394,53 +3678,9 @@ var App = {
       if(to) clearTimeout(to);
     });
   },
-  /* 把当前作业快照 POST 到自建服务器。可从按钮 / 定时器 / 启动时多路调用 */
-  cloudSyncNow:function(){
-    /* 设置页开着的话先收走输入框里的值（没点失焦直接按「立即同步」也不丢） */
-    var uEl = document.getElementById('cloud_url');
-    var tEl = document.getElementById('cloud_token');
-    if(uEl) cloudCfg.url = (uEl.value || '').trim();
-    if(tEl) cloudCfg.token = (tEl.value || '').trim();
-    saveCloud();
-    var prob = cloudUrlProblem(cloudCfg.url);
-    if(prob){ cloudCfg.lastOk = false; cloudCfg.lastErr = prob; saveCloud(); refreshCloudStatus(); return; }
-    if(!cloudCfg.token){ cloudCfg.lastOk = false; cloudCfg.lastErr = '还没填同步密钥'; saveCloud(); refreshCloudStatus(); return; }
-    if(_cloudBusy) return;
-    _cloudBusy = true;
-    cloudCfg.lastOk = null; cloudCfg.lastErr = '同步中…';
-    saveCloud(); refreshCloudStatus();
-
-    var opts = {
-      method:'POST',
-      headers:{ 'Content-Type':'application/json', 'X-Auth':cloudCfg.token },
-      body: JSON.stringify(cloudSnapshot())
-    };
-    var to = null;
-    try{
-      var ctrl = new AbortController();
-      opts.signal = ctrl.signal;
-      to = setTimeout(function(){ ctrl.abort(); }, 15000);
-    }catch(e){}
-    var p;
-    try{ p = fetch(cloudCfg.url, opts); }
-    catch(e){ p = Promise.reject(e); }
-    p.then(function(r){
-      if(!r.ok) throw new Error('服务器返回 HTTP ' + r.status);
-      return r.json()['catch'](function(){ return {}; });
-    }).then(function(j){
-      if(j && j.ok === false) throw new Error(j.error || '服务器拒绝了这次同步');
-      cloudCfg.lastAt = Date.now(); cloudCfg.lastOk = true; cloudCfg.lastErr = '';
-    })['catch'](function(e){
-      var m = String((e && e.message) || e || '未知错误');
-      if(/abort/i.test(m)) m = '超时：15 秒没有响应';
-      else if(/Failed to fetch|NetworkError|load failed/i.test(m))
-        m = '连不上：检查地址、https 与服务器是否在运行';
-      cloudCfg.lastOk = false; cloudCfg.lastErr = m;
-    })['then'](function(){
-      if(to) clearTimeout(to);
-      _cloudBusy = false;
-      saveCloud(); refreshCloudStatus();
-    });
+  /* 把当前作业快照 POST 到自建服务器（按钮传 true/不传=手动，定时器传 false=自动） */
+  cloudSyncNow:function(manual){
+    return cloudSyncNow(manual !== false);
   },
 
   /* ---- 版本更新 ---- */
@@ -3570,7 +3810,7 @@ var App = {
         return;
       }
       if(!confirm('恢复备份会覆盖当前全部数据：\n考勤、在宿记录、课程备注、作业都会变成文件里的样子。\n\n确定继续？')) return;
-      db = obj; normalize(); saveDb(); render(true);
+      adoptRestoredDb(obj); render(true);
       alert('已恢复备份');
     };
     r.readAsText(f);
@@ -3598,7 +3838,7 @@ var App = {
   resetAll:function(){
     if(!confirm('将清空所有考勤、在宿记录、课表、成员、课程备注与作业，恢复为初始状态。此操作不可撤销，确定？')) return;
     if(!confirm('再确认一次：真的要清空吗？')) return;
-    db = seedDb(); saveDb(); render(true);
+    resetAllData(); render(true);
   }
 };
 function nameOf(id){
@@ -3657,8 +3897,10 @@ window.addEventListener('hashchange', function(){
   if(VIEWS[k] && state.tab !== k){ state.tab = k; render(); }
 });
 render();
-/* 配了云端同步的话，打开应用后静默补传一次（把手机上的最新数据推给服务器） */
-if(cloudReady()) setTimeout(function(){ App.cloudSyncNow(); }, 3000);
+/* 打开应用后静默补传一次：只补"确实有未确认改动/上次没发完"的情况。
+   首次使用、本机数据损坏、本机写入失败都不自动上传，避免用空清单或不落盘的值覆盖远端。 */
+if(cloudReady() && cloudSyncNeeded() && DB_STATE === 'ok' && DB_WRITE_OK && !DB_FRESH)
+  setTimeout(function(){ App.cloudSyncNow(false); }, 3000);
 
 /* 自检：页面上 onclick 引用的 App.xxx 若未定义，会在控制台报警。
    防止"加了按钮但忘了把处理函数挂到 App 上"这类问题（点下去没反应）。 */
